@@ -1,0 +1,645 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tidebound — The Lantern Shoals</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b1622;height:100%}
+  body{display:flex;align-items:center;justify-content:center;min-height:100vh}
+  canvas{display:block;width:min(100vw,calc(100vh*1280/480));height:auto;box-shadow:0 18px 60px rgba(0,0,0,.55)}
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="480"></canvas>
+<script>
+'use strict';
+// Tidebound — The Lantern Shoals
+// A turn-based tactics game on an island whose low ground floods every
+// three rounds. Four lantern-keepers hold the shoals against five
+// dark-tide creatures. One static page, canvas only, no network.
+
+// ---------- deterministic random ----------
+function mulberry32(seed){let a=seed>>>0;return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+const params=new URLSearchParams(location.search);
+const SEED=Number(params.get('seed')||7);
+const SHOT=params.get('shot')||'';
+let rng=mulberry32(SEED);
+
+// ---------- board ----------
+const COLS=8,ROWS=6,TILE=64,BX=36,BY=72;
+// height: 0 low (floods), 1 meadow, 2 high rock / lighthouse knoll
+const HEIGHT=[
+  [1,1,0,0,1,1,2,1],
+  [1,0,0,1,1,0,1,1],
+  [2,1,1,0,0,1,1,0],
+  [1,1,0,0,1,1,0,1],
+  [1,0,1,1,0,0,1,2],
+  [1,1,1,0,0,1,1,1],
+];
+const key=(x,y)=>x+','+y;
+const inBoard=(x,y)=>x>=0&&y>=0&&x<COLS&&y<ROWS;
+const manhattan=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+
+// ---------- units ----------
+const KINDS={
+  warden:{name:'Lantern Warden',role:'Melee · high defence',hp:30,move:3,range:1,atk:9,def:4,color:'#f2b04e',dark:'#8a5a1e',glyph:'W'},
+  netter:{name:'Net Fisher',role:'Ranged · roots foes',hp:20,move:3,range:3,atk:6,def:1,color:'#5ec8b4',dark:'#1f6f60',glyph:'N'},
+  mage:{name:'Tide Caller',role:'Splash damage',hp:18,move:3,range:3,atk:8,def:0,color:'#7aa7e8',dark:'#33548f',glyph:'T'},
+  gull:{name:'Courier Gull',role:'Fast · heals allies',hp:17,move:5,range:2,atk:4,def:1,color:'#f4ecd8',dark:'#9a8a5f',glyph:'G',heal:10},
+  crab:{name:'Gloom Crab',role:'Dark-tide brute',hp:20,move:3,range:1,atk:6,def:2,color:'#8e5aa8',dark:'#4c2a63',glyph:'C'},
+  eel:{name:'Murklight Eel',role:'Dark-tide striker',hp:15,move:4,range:2,atk:5,def:1,color:'#5a6fd6',dark:'#2c3878',glyph:'E'},
+  urchin:{name:'Thorn Urchin',role:'Dark-tide spitter',hp:14,move:2,range:3,atk:5,def:2,color:'#b0526b',dark:'#5f2438',glyph:'U'},
+};
+function makeUnit(kind,side,x,y){
+  const k=KINDS[kind];
+  return {kind,side,x,y,hp:k.hp,maxHp:k.hp,moved:false,acted:false,rooted:0,alive:true,flash:0};
+}
+function newGame(seed){
+  rng=mulberry32(seed==null?SEED:seed);
+  return {
+    round:1,phase:'player',selected:null,hover:null,cursor:{x:1,y:2},
+    units:[
+      makeUnit('warden','player',1,2),makeUnit('netter','player',0,4),
+      makeUnit('mage','player',1,5),makeUnit('gull','player',0,1),
+      makeUnit('crab','enemy',6,1),makeUnit('eel','enemy',7,3),
+      makeUnit('urchin','enemy',6,4),makeUnit('crab','enemy',7,5),
+      makeUnit('eel','enemy',5,0),
+    ],
+    log:['Round 1 — the tide is low. Hold the shoals!'],
+    over:null,floaters:[],shake:0,
+  };
+}
+let G=newGame();
+let screen='title'; // title | play | help | end
+let soundOn=true;
+
+// tide: rounds 1-3 low, 4-6 high, 7-9 low ...
+function tideHigh(round){return Math.floor((round-1)/3)%2===1;}
+function tideIn(round){return 3-((round-1)%3);}
+function isShallow(x,y,round){return tideHigh(round==null?G.round:round)&&HEIGHT[y][x]===0;}
+function unitAt(x,y){return G.units.find(u=>u.alive&&u.x===x&&u.y===y)||null;}
+
+// ---------- movement / ranges ----------
+function moveRange(u){
+  const budget=u.rooted>0?0:KINDS[u.kind].move;
+  const dist=new Map([[key(u.x,u.y),0]]);const q=[{x:u.x,y:u.y,d:0}];
+  while(q.length){
+    const c=q.shift();
+    for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){
+      const x=c.x+dx,y=c.y+dy;if(!inBoard(x,y))continue;
+      const occ=unitAt(x,y);if(occ&&occ!==u)continue;
+      const cost=c.d+(isShallow(x,y)?2:1);
+      if(cost>budget)continue;
+      const k=key(x,y);
+      if(dist.has(k)&&dist.get(k)<=cost)continue;
+      dist.set(k,cost);q.push({x,y,d:cost});
+    }
+  }
+  dist.delete(key(u.x,u.y));
+  return dist;
+}
+function attackTiles(u){
+  const r=KINDS[u.kind].range,out=[];
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    const d=Math.abs(x-u.x)+Math.abs(y-u.y);
+    if(d>=1&&d<=r)out.push({x,y});
+  }
+  return out;
+}
+function targetsOf(u){
+  return G.units.filter(t=>t.alive&&t.side!==u.side&&manhattan(u,t)<=KINDS[u.kind].range);
+}
+function healTargetsOf(u){
+  if(!KINDS[u.kind].heal)return[];
+  return G.units.filter(t=>t.alive&&t.side===u.side&&t.hp<t.maxHp&&manhattan(u,t)<=KINDS[u.kind].range);
+}
+
+// ---------- combat ----------
+function log(msg){G.log.push(msg);if(G.log.length>6)G.log.shift();}
+function floater(x,y,text,color){G.floaters.push({x,y,text,color,t:0});}
+function damage(attacker,target){
+  const raw=KINDS[attacker.kind].atk+Math.floor(rng()*3)-1;
+  let dealt=Math.max(1,raw-KINDS[target.kind].def);
+  if(isShallow(target.x,target.y))dealt+=1; // footing lost in the shallows
+  target.hp-=dealt;target.flash=1;
+  floater(target.x,target.y,'-'+dealt,target.side==='player'?'#ff9d7a':'#ffd166');
+  log(KINDS[attacker.kind].name+' hits '+KINDS[target.kind].name+' for '+dealt+'.');
+  if(attacker.kind==='netter'&&target.alive){target.rooted=1;log(KINDS[target.kind].name+' is rooted by the net!');}
+  if(attacker.kind==='mage'){
+    for(const t of G.units){
+      if(t.alive&&t!==target&&t.side!==attacker.side&&manhattan(t,target)===1){
+        t.hp-=2;t.flash=1;floater(t.x,t.y,'-2','#ffd166');
+        if(t.hp<=0)kill(t);
+      }
+    }
+  }
+  if(target.hp<=0)kill(target);
+  checkEnd();
+}
+function kill(u){
+  if(!u.alive)return;u.alive=false;u.hp=0;
+  floater(u.x,u.y,'down','#e8e3d5');
+  log(KINDS[u.kind].name+' is swept away.');
+  if(G.selected===u)G.selected=null;
+}
+function healUnit(healer,target){
+  const amount=Math.min(KINDS[healer.kind].heal,target.maxHp-target.hp);
+  target.hp+=amount;floater(target.x,target.y,'+'+amount,'#8fe3a8');
+  log(KINDS[healer.kind].name+' mends '+KINDS[target.kind].name+' (+'+amount+').');
+}
+function checkEnd(){
+  if(G.over)return;
+  const p=G.units.some(u=>u.alive&&u.side==='player');
+  const e=G.units.some(u=>u.alive&&u.side==='enemy');
+  if(!e)G.over='win';else if(!p)G.over='lose';
+  if(G.over){screen='end';log(G.over==='win'?'The shoals are safe.':'The dark tide takes the island.');}
+}
+
+// ---------- enemy AI ----------
+function aiTakeTurn(u){
+  if(!u.alive||G.over)return;
+  // pick the weakest reachable-or-nearest player; avoid shallows
+  const players=G.units.filter(t=>t.alive&&t.side==='player');
+  if(!players.length)return;
+  const range=moveRange(u);
+  let best=null;
+  const spots=[{x:u.x,y:u.y},...[...range.keys()].map(k=>{const[x,y]=k.split(',').map(Number);return{x,y};})];
+  for(const s of spots){
+    for(const t of players){
+      const d=Math.abs(s.x-t.x)+Math.abs(s.y-t.y);
+      const canHit=d<=KINDS[u.kind].range;
+      let score=(canHit?1000:0)-d*10-t.hp*2-(isShallow(s.x,s.y)?25:0)+rng()*4;
+      if(!best||score>best.score)best={score,x:s.x,y:s.y,target:t,canHit};
+    }
+  }
+  if(best&&(best.x!==u.x||best.y!==u.y)){u.x=best.x;u.y=best.y;}
+  u.moved=true;
+  const targets=targetsOf(u).sort((a,b)=>a.hp-b.hp);
+  if(targets.length){damage(u,targets[0]);}
+  u.acted=true;
+}
+function endPlayerPhase(){
+  if(G.phase!=='player'||G.over)return;
+  G.phase='enemy';G.selected=null;
+  const foes=G.units.filter(u=>u.alive&&u.side==='enemy');
+  if(SHOT||typeof document==='undefined'){foes.forEach(aiTakeTurn);startRound();}
+  else{
+    let i=0;
+    const step=()=>{if(i<foes.length&&!G.over){aiTakeTurn(foes[i++]);draw();setTimeout(step,420);}else startRound();};
+    setTimeout(step,350);
+  }
+}
+function startRound(){
+  if(G.over)return;
+  G.round++;G.phase='player';
+  for(const u of G.units){u.moved=false;u.acted=false;if(u.rooted>0)u.rooted--;}
+  if(tideIn(G.round)===3)log(tideHigh(G.round)?'The tide rises — low ground floods!':'The tide falls — the shoals drain.');
+  else log('Round '+G.round+' — tide turns in '+tideIn(G.round)+'.');
+  draw();
+}
+// headless full battle for testing: player side uses the same greedy brain
+function autoBattle(seed){
+  G=newGame(seed);screen='play';let guard=0;
+  while(!G.over&&guard++<60){
+    for(const u of G.units.filter(u=>u.alive&&u.side==='player')){
+      if(G.over)break;
+      const heals=healTargetsOf(u);
+      if(heals.length){healUnit(u,heals.sort((a,b)=>a.hp-b.hp)[0]);u.acted=true;continue;}
+      // borrow enemy brain by flipping sides temporarily is messy; do simple:
+      const foes=G.units.filter(t=>t.alive&&t.side==='enemy');
+      const range=moveRange(u);let best=null;
+      const spots=[{x:u.x,y:u.y},...[...range.keys()].map(k=>{const[x,y]=k.split(',').map(Number);return{x,y};})];
+      for(const s of spots)for(const t of foes){
+        const d=Math.abs(s.x-t.x)+Math.abs(s.y-t.y);
+        const score=(d<=KINDS[u.kind].range?1000:0)-d*10-t.hp*2-(isShallow(s.x,s.y)?25:0);
+        if(!best||score>best.score)best={score,x:s.x,y:s.y};
+      }
+      if(best){u.x=best.x;u.y=best.y;}
+      const targets=targetsOf(u).sort((a,b)=>a.hp-b.hp);
+      if(targets.length)damage(u,targets[0]);
+      else{const h=healTargetsOf(u);if(h.length)healUnit(u,h[0]);}
+      u.moved=u.acted=true;
+    }
+    if(G.over)break;
+    G.phase='enemy';
+    for(const u of G.units.filter(u=>u.alive&&u.side==='enemy'))aiTakeTurn(u);
+    if(G.over)break;
+    G.round++;G.phase='player';
+    for(const u of G.units){u.moved=false;u.acted=false;if(u.rooted>0)u.rooted--;}
+  }
+  return {over:G.over,rounds:G.round,
+    playersAlive:G.units.filter(u=>u.alive&&u.side==='player').length,
+    enemiesAlive:G.units.filter(u=>u.alive&&u.side==='enemy').length};
+}
+
+// ---------- sound ----------
+let audioCtx=null;
+function beep(freq,dur,type){
+  if(!soundOn||typeof AudioContext==='undefined')return;
+  try{
+    audioCtx=audioCtx||new AudioContext();
+    const o=audioCtx.createOscillator(),g=audioCtx.createGain();
+    o.type=type||'sine';o.frequency.value=freq;
+    g.gain.setValueAtTime(0.08,audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001,audioCtx.currentTime+(dur||0.15));
+    o.connect(g).connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+(dur||0.15));
+  }catch(e){}
+}
+
+// ---------- drawing ----------
+const canvas=document.getElementById('game');
+const ctx=canvas.getContext('2d');
+const tileCX=x=>BX+x*TILE+TILE/2, tileCY=y=>BY+y*TILE+TILE/2;
+
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function text(str,x,y,size,color,align,weight){
+  ctx.fillStyle=color;ctx.font=(weight||600)+' '+size+'px Georgia, "Times New Roman", serif';
+  ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(str,x,y);
+}
+function drawBackground(){
+  const g=ctx.createLinearGradient(0,0,0,480);
+  g.addColorStop(0,'#16283d');g.addColorStop(0.55,'#1d3a4a');g.addColorStop(1,'#274b52');
+  ctx.fillStyle=g;ctx.fillRect(0,0,1280,480);
+  // sea sparkles (seeded, stable)
+  const r=mulberry32(99);
+  ctx.fillStyle='rgba(190,225,230,0.35)';
+  for(let i=0;i<70;i++){const x=r()*1280,y=r()*480;ctx.fillRect(x,y,2.4,1.4);}
+  // warm lantern glow top-left
+  const glow=ctx.createRadialGradient(90,40,10,90,40,340);
+  glow.addColorStop(0,'rgba(255,196,96,0.35)');glow.addColorStop(1,'rgba(255,196,96,0)');
+  ctx.fillStyle=glow;ctx.fillRect(0,0,640,420);
+}
+function drawBoard(){
+  // island slab
+  ctx.fillStyle='rgba(0,0,0,0.35)';rr(BX-14,BY-10,COLS*TILE+28,ROWS*TILE+30,18);ctx.fill();
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    const px=BX+x*TILE,py=BY+y*TILE,h=HEIGHT[y][x],shallow=isShallow(x,y);
+    let fill;
+    if(shallow)fill=(x+y)%2?'#3d7f96':'#478ca3';
+    else if(h===0)fill=(x+y)%2?'#d9c08a':'#e3cb97';
+    else if(h===1)fill=(x+y)%2?'#7fae6d':'#8ab877';
+    else fill=(x+y)%2?'#9a8f7d':'#a79b87';
+    ctx.fillStyle=fill;rr(px+2,py+2,TILE-4,TILE-4,9);ctx.fill();
+    if(shallow){ // wavelets
+      ctx.strokeStyle='rgba(230,248,250,0.65)';ctx.lineWidth=2;ctx.beginPath();
+      for(let w=0;w<2;w++){const wy=py+20+w*22;
+        ctx.moveTo(px+10,wy);ctx.quadraticCurveTo(px+22,wy-6,px+34,wy);
+        ctx.quadraticCurveTo(px+46,wy+6,px+56,wy);}
+      ctx.stroke();
+    }else if(h===1){ // grass tufts
+      ctx.strokeStyle='rgba(46,90,44,0.55)';ctx.lineWidth=2;ctx.beginPath();
+      const r=mulberry32(x*31+y*17+5);
+      for(let i=0;i<3;i++){const gx=px+12+r()*40,gy=py+44+r()*12;
+        ctx.moveTo(gx,gy);ctx.lineTo(gx-3,gy-9);ctx.moveTo(gx+4,gy);ctx.lineTo(gx+7,gy-10);}
+      ctx.stroke();
+    }else if(h===2){ // rock
+      ctx.fillStyle='rgba(70,62,50,0.5)';ctx.beginPath();
+      ctx.moveTo(px+16,py+50);ctx.lineTo(px+30,py+24);ctx.lineTo(px+44,py+34);ctx.lineTo(px+52,py+50);ctx.closePath();ctx.fill();
+    }else{ // dry low sand dots
+      ctx.fillStyle='rgba(150,118,66,0.5)';
+      const r=mulberry32(x*13+y*29+2);
+      for(let i=0;i<4;i++){ctx.beginPath();ctx.arc(px+12+r()*40,py+12+r()*40,2,0,7);ctx.fill();}
+    }
+  }
+  // lighthouse on the knoll (2,0)... drawn at tile (6,0) high ground edge
+  drawLighthouse(tileCX(6),tileCY(0)-6);
+}
+function drawLighthouse(cx,cy){
+  ctx.save();ctx.translate(cx,cy);
+  ctx.fillStyle='rgba(255,210,110,0.20)';ctx.beginPath();
+  ctx.moveTo(0,-34);ctx.lineTo(120,-58);ctx.lineTo(120,-6);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#f3ead6';ctx.beginPath();
+  ctx.moveTo(-11,26);ctx.lineTo(-7,-22);ctx.lineTo(7,-22);ctx.lineTo(11,26);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#c75146';ctx.fillRect(-9,-8,18,9);ctx.fillRect(-10,10,20,9);
+  ctx.fillStyle='#3a2f28';rr(-8,-34,16,13,3);ctx.fill();
+  ctx.fillStyle='#ffd166';ctx.beginPath();ctx.arc(0,-27,5,0,7);ctx.fill();
+  ctx.fillStyle='#3a2f28';ctx.beginPath();ctx.moveTo(-11,-34);ctx.lineTo(0,-45);ctx.lineTo(11,-34);ctx.closePath();ctx.fill();
+  ctx.restore();
+}
+function drawHighlights(){
+  const u=G.selected;
+  if(!u||G.phase!=='player')return;
+  if(!u.moved){
+    for(const k of moveRange(u).keys()){
+      const[x,y]=k.split(',').map(Number);
+      ctx.fillStyle='rgba(84,160,255,0.45)';rr(BX+x*TILE+4,BY+y*TILE+4,TILE-8,TILE-8,9);ctx.fill();
+      ctx.strokeStyle='rgba(190,225,255,0.9)';ctx.lineWidth=2;rr(BX+x*TILE+4,BY+y*TILE+4,TILE-8,TILE-8,9);ctx.stroke();
+    }
+  }
+  if(!u.acted){
+    for(const t of attackTiles(u)){
+      const occ=unitAt(t.x,t.y);
+      const isTarget=occ&&occ.side!==u.side;
+      const isHeal=occ&&occ.side===u.side&&KINDS[u.kind].heal&&occ.hp<occ.maxHp;
+      ctx.fillStyle=isHeal?'rgba(90,220,140,0.5)':isTarget?'rgba(255,80,70,0.55)':'rgba(255,110,90,0.22)';
+      rr(BX+t.x*TILE+7,BY+t.y*TILE+7,TILE-14,TILE-14,8);ctx.fill();
+      if(isTarget||isHeal){ctx.strokeStyle=isHeal?'#b9ffd2':'#ffc4b8';ctx.lineWidth=2.5;
+        rr(BX+t.x*TILE+7,BY+t.y*TILE+7,TILE-14,TILE-14,8);ctx.stroke();}
+    }
+  }
+  ctx.strokeStyle='#ffd166';ctx.lineWidth=3;
+  rr(BX+u.x*TILE+3,BY+u.y*TILE+3,TILE-6,TILE-6,10);ctx.stroke();
+}
+function drawUnit(u){
+  const cx=tileCX(u.x),cy=tileCY(u.y),k=KINDS[u.kind];
+  const spent=u.side==='player'&&u.moved&&u.acted;
+  ctx.save();ctx.translate(cx,cy);
+  if(spent)ctx.globalAlpha=0.55;
+  // shadow + base ring
+  ctx.fillStyle='rgba(20,30,30,0.35)';ctx.beginPath();ctx.ellipse(0,20,20,7,0,0,7);ctx.fill();
+  ctx.strokeStyle=u.side==='player'?'#ffd166':'#c77dff';ctx.lineWidth=3;
+  ctx.beginPath();ctx.ellipse(0,19,21,8,0,0,7);ctx.stroke();
+  const bob=Math.sin((u.x*3+u.y*5))*1.5;
+  ctx.translate(0,bob);
+  if(u.kind==='warden'){
+    ctx.fillStyle=k.dark;rr(-13,-6,26,28,8);ctx.fill();           // coat
+    ctx.fillStyle=k.color;rr(-13,-6,26,10,5);ctx.fill();          // shoulders
+    ctx.fillStyle='#f6d7b0';ctx.beginPath();ctx.arc(0,-14,10,0,7);ctx.fill(); // face
+    ctx.fillStyle='#5b4326';ctx.beginPath();ctx.arc(0,-18,10.5,Math.PI,0);ctx.fill(); // hood
+    ctx.strokeStyle='#7a5a2e';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(14,18);ctx.lineTo(18,-16);ctx.stroke(); // staff
+    ctx.fillStyle='#ffd166';rr(12,-26,13,14,3);ctx.fill();        // lantern
+    ctx.strokeStyle='#7a5a2e';ctx.lineWidth=2;rr(12,-26,13,14,3);ctx.stroke();
+  }else if(u.kind==='netter'){
+    ctx.fillStyle=k.dark;rr(-12,-4,24,26,8);ctx.fill();
+    ctx.fillStyle='#f6d7b0';ctx.beginPath();ctx.arc(0,-13,10,0,7);ctx.fill();
+    ctx.fillStyle='#e8dcc0';ctx.beginPath();ctx.ellipse(0,-19,15,5,0,0,7);ctx.fill(); // sun hat
+    ctx.fillStyle=k.color;rr(-8,-26,16,8,4);ctx.fill();
+    ctx.strokeStyle='rgba(240,240,220,0.9)';ctx.lineWidth=1.6;   // net
+    ctx.beginPath();ctx.arc(17,6,11,0,7);ctx.stroke();
+    ctx.beginPath();for(let i=-1;i<=1;i++){ctx.moveTo(17+i*7,-4);ctx.lineTo(17+i*7,16);ctx.moveTo(7,6+i*7);ctx.lineTo(27,6+i*7);}ctx.stroke();
+  }else if(u.kind==='mage'){
+    ctx.fillStyle=k.dark;ctx.beginPath();ctx.moveTo(-14,22);ctx.lineTo(0,-16);ctx.lineTo(14,22);ctx.closePath();ctx.fill(); // robe
+    ctx.fillStyle=k.color;ctx.beginPath();ctx.moveTo(-9,22);ctx.lineTo(0,-8);ctx.lineTo(9,22);ctx.closePath();ctx.fill();
+    ctx.fillStyle='#f6d7b0';ctx.beginPath();ctx.arc(0,-16,9,0,7);ctx.fill();
+    ctx.fillStyle='#2c4a7c';ctx.beginPath();ctx.moveTo(-13,-20);ctx.lineTo(2,-40);ctx.lineTo(13,-20);ctx.closePath();ctx.fill(); // hat
+    ctx.fillStyle='#9fd8ff';ctx.beginPath();ctx.arc(17,-12,6,0,7);ctx.fill(); // tide orb
+    ctx.strokeStyle='#cfeaff';ctx.lineWidth=2;ctx.beginPath();ctx.arc(17,-12,9,0.4,2.6);ctx.stroke();
+  }else if(u.kind==='gull'){
+    ctx.fillStyle='#ffffff';ctx.beginPath();ctx.ellipse(0,2,17,12,-0.2,0,7);ctx.fill(); // body
+    ctx.fillStyle='#dfe7ee';ctx.beginPath();ctx.ellipse(-4,-4,15,7,-0.7,0,7);ctx.fill(); // wing
+    ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(14,-8,8,0,7);ctx.fill(); // head
+    ctx.fillStyle='#f2a03d';ctx.beginPath();ctx.moveTo(20,-9);ctx.lineTo(31,-6);ctx.lineTo(20,-4);ctx.closePath();ctx.fill(); // beak
+    ctx.fillStyle='#22303c';ctx.beginPath();ctx.arc(15,-10,1.8,0,7);ctx.fill();
+    ctx.fillStyle='#c75146';rr(-6,8,13,10,2);ctx.fill();          // mail satchel
+    ctx.strokeStyle='#f2a03d';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(-2,14);ctx.lineTo(-2,21);ctx.moveTo(5,14);ctx.lineTo(5,21);ctx.stroke();
+  }else if(u.kind==='crab'){
+    ctx.fillStyle=k.dark;ctx.beginPath();ctx.ellipse(0,6,19,13,0,0,7);ctx.fill();
+    ctx.fillStyle=k.color;ctx.beginPath();ctx.ellipse(0,2,16,11,0,0,7);ctx.fill();
+    for(const s of[-1,1]){ // claws
+      ctx.fillStyle=k.color;ctx.beginPath();ctx.arc(s*20,-8,9,0,7);ctx.fill();
+      ctx.fillStyle='#2c1a3d';ctx.beginPath();ctx.moveTo(s*20,-16);ctx.lineTo(s*27,-8);ctx.lineTo(s*20,-3);ctx.closePath();ctx.fill();
+      ctx.strokeStyle=k.dark;ctx.lineWidth=3;ctx.beginPath();
+      for(let i=0;i<3;i++){ctx.moveTo(s*14,10+i*3);ctx.lineTo(s*24,16+i*4);}ctx.stroke();
+    }
+    ctx.fillStyle='#ffe9a8';ctx.beginPath();ctx.arc(-6,-8,3,0,7);ctx.arc(6,-8,3,0,7);ctx.fill();
+    ctx.fillStyle='#1c1026';ctx.beginPath();ctx.arc(-6,-8,1.5,0,7);ctx.arc(6,-8,1.5,0,7);ctx.fill();
+  }else if(u.kind==='eel'){
+    ctx.strokeStyle=k.dark;ctx.lineWidth=13;ctx.lineCap='round';ctx.beginPath();
+    ctx.moveTo(-18,16);ctx.quadraticCurveTo(-4,-2,4,8);ctx.quadraticCurveTo(10,15,14,-6);ctx.stroke();
+    ctx.strokeStyle=k.color;ctx.lineWidth=9;ctx.beginPath();
+    ctx.moveTo(-18,16);ctx.quadraticCurveTo(-4,-2,4,8);ctx.quadraticCurveTo(10,15,14,-6);ctx.stroke();
+    ctx.fillStyle=k.color;ctx.beginPath();ctx.ellipse(16,-9,9,7,-0.4,0,7);ctx.fill();
+    ctx.fillStyle='#ffe9a8';ctx.beginPath();ctx.arc(18,-11,2.6,0,7);ctx.fill();
+    ctx.fillStyle='#fff3b0';ctx.beginPath();ctx.arc(-2,2,2.4,0,7);ctx.arc(6,10,2,0,7);ctx.fill(); // glow spots
+  }else{ // urchin
+    ctx.fillStyle=k.dark;ctx.beginPath();ctx.arc(0,4,15,0,7);ctx.fill();
+    ctx.strokeStyle=k.color;ctx.lineWidth=3;ctx.lineCap='round';ctx.beginPath();
+    for(let i=0;i<12;i++){const a=i/12*Math.PI*2;
+      ctx.moveTo(Math.cos(a)*12,4+Math.sin(a)*12);ctx.lineTo(Math.cos(a)*22,4+Math.sin(a)*22);}
+    ctx.stroke();
+    ctx.fillStyle='#ffd9e2';ctx.beginPath();ctx.arc(-5,1,3,0,7);ctx.arc(5,1,3,0,7);ctx.fill();
+    ctx.fillStyle='#33101c';ctx.beginPath();ctx.arc(-5,1,1.5,0,7);ctx.arc(5,1,1.5,0,7);ctx.fill();
+  }
+  if(u.flash>0){ctx.globalAlpha=Math.min(0.7,u.flash);ctx.fillStyle='#ffffff';
+    ctx.beginPath();ctx.arc(0,-2,24,0,7);ctx.fill();ctx.globalAlpha=spent?0.55:1;}
+  ctx.restore();
+  // hp bar
+  const w=42,x=cx-w/2,y=cy+27;
+  ctx.fillStyle='rgba(10,18,26,0.75)';rr(x-1,y-1,w+2,8,4);ctx.fill();
+  ctx.fillStyle=u.hp/u.maxHp>0.4?'#7ed491':'#ff8a70';
+  rr(x,y,w*Math.max(0,u.hp/u.maxHp),6,3);ctx.fill();
+  text(u.hp+'',cx,y+3,10,'#ffffff','center',800);
+  if(u.rooted>0)text('ROOTED',cx,cy-34,10,'#b9ffd2','center',800);
+}
+function drawPanel(){
+  const px=584;
+  ctx.fillStyle='rgba(13,26,40,0.88)';rr(px,18,664,444,16);ctx.fill();
+  ctx.strokeStyle='rgba(255,209,102,0.35)';ctx.lineWidth=1.5;rr(px,18,664,444,16);ctx.stroke();
+  text('TIDEBOUND',px+26,48,30,'#ffd166','left',800);
+  text('the lantern shoals',px+28,74,15,'#bcd6de','left',600);
+  // round + tide
+  const high=tideHigh(G.round);
+  ctx.fillStyle=high?'rgba(70,140,180,0.35)':'rgba(255,196,96,0.22)';
+  rr(px+360,28,278,52,12);ctx.fill();
+  text('Round '+G.round,px+380,46,19,'#ffffff','left',800);
+  text((high?'High tide — shallows slow you':'Low tide — shoals dry')+' · turns in '+tideIn(G.round),
+       px+380,68,13.5,high?'#bfe6ff':'#ffe3ae','left',600);
+  // turn order strip
+  text('TURN ORDER',px+26,108,12,'#8fb4c4','left',800);
+  const order=[...G.units.filter(u=>u.alive&&u.side==='player'),...G.units.filter(u=>u.alive&&u.side==='enemy')];
+  order.forEach((u,i)=>{
+    const x=px+26+i*66,y=124,k=KINDS[u.kind];
+    const done=u.side==='player'?(u.moved&&u.acted):G.phase==='player';
+    ctx.globalAlpha=done?0.45:1;
+    ctx.fillStyle=k.dark;rr(x,y,58,46,10);ctx.fill();
+    ctx.strokeStyle=G.selected===u?'#ffd166':u.side==='player'?'rgba(255,209,102,0.6)':'rgba(199,125,255,0.6)';
+    ctx.lineWidth=G.selected===u?3:1.5;rr(x,y,58,46,10);ctx.stroke();
+    ctx.fillStyle=k.color;ctx.beginPath();ctx.arc(x+29,y+17,11,0,7);ctx.fill();
+    text(k.glyph,x+29,y+18,13,'#16283d','center',800);
+    text(u.hp+' hp',x+29,y+37,11,'#e8f2f5','center',700);
+    ctx.globalAlpha=1;
+  });
+  // selected / hover info
+  const info=G.selected||(G.hover?unitAt(G.hover.x,G.hover.y):null);
+  let iy=196;
+  if(info){
+    const k=KINDS[info.kind];
+    text(k.name+(info.side==='enemy'?'  (enemy)':''),px+26,iy,20,info.side==='player'?'#ffe3ae':'#e3c8ff','left',800);
+    text(k.role+' · HP '+info.hp+'/'+info.maxHp+' · Move '+k.move+' · Range '+k.range+
+         ' · Atk '+k.atk+' · Def '+k.def+(k.heal?' · Heal '+k.heal:''),
+         px+26,iy+26,14.5,'#d7e6ec','left',600);
+    if(info.side==='player'&&G.phase==='player')
+      text(info.moved&&info.acted?'Done for this round.':
+           !info.moved?'Click a blue tile to move, then click a red foe to strike.':
+           'Click a red foe to strike, or press Space to wait.',
+           px+26,iy+50,14,'#9fd8b4','left',600);
+  }else{
+    text(G.phase==='player'?'Your move, keeper.':'The dark tide moves…',px+26,iy,20,'#ffe3ae','left',800);
+    text('Click one of your four keepers. Blue = move, red = strike range.',px+26,iy+26,14.5,'#d7e6ec','left',600);
+    text('Low sand floods at high tide: crossing shallows costs +1 move',px+26,iy+50,14,'#9fc3d4','left',600);
+    text('and a unit caught standing in them takes +1 damage.',px+26,iy+70,14,'#9fc3d4','left',600);
+  }
+  // log
+  text('BATTLE LOG',px+26,300,12,'#8fb4c4','left',800);
+  G.log.slice(-4).forEach((line,i)=>text(line,px+26,324+i*21,14,'#cfe0e8','left',600));
+  // buttons
+  drawButton(px+26,404,190,44,G.phase==='player'?'End turn  (E)':'Enemy turn…',G.phase==='player');
+  drawButton(px+232,404,150,44,soundOn?'Sound: on (M)':'Sound: off (M)',true);
+  drawButton(px+398,404,150,44,'Help  (H)',true);
+  drawButton(px+564,404,74,44,'Restart',true);
+}
+function drawButton(x,y,w,h,label,enabled){
+  ctx.fillStyle=enabled?'#b97e2c':'#44586a';rr(x,y,w,h,11);ctx.fill();
+  ctx.strokeStyle='rgba(255,227,174,0.7)';ctx.lineWidth=1.5;rr(x,y,w,h,11);ctx.stroke();
+  text(label,x+w/2,y+h/2+1,15,'#fff8ea','center',800);
+}
+function drawTitle(){
+  drawBoard();G.units.forEach(drawUnit);
+  ctx.fillStyle='rgba(8,18,30,0.72)';ctx.fillRect(0,0,1280,480);
+  text('TIDEBOUND',640,128,72,'#ffd166','center',800);
+  text('— the lantern shoals —',640,178,24,'#bfe6ff','center',600);
+  text('Four lantern-keepers. Five dark-tide creatures. One island that floods every three rounds.',640,228,19,'#e8f2f5','center',600);
+  text('Move on blue, strike on red. Mind the shallows when the tide comes in.',640,258,17,'#cfe0e8','center',600);
+  drawButton(515,300,250,54,'Begin the defence',true);
+  text('Mouse or arrow keys + Enter · E end turn · H help · M sound',640,392,15,'#9fc3d4','center',600);
+}
+function drawHelp(){
+  drawBoard();G.units.forEach(drawUnit);
+  ctx.fillStyle='rgba(8,18,30,0.82)';ctx.fillRect(0,0,1280,480);
+  ctx.fillStyle='rgba(13,26,40,0.95)';rr(300,52,680,376,18);ctx.fill();
+  ctx.strokeStyle='rgba(255,209,102,0.4)';rr(300,52,680,376,18);ctx.stroke();
+  text('How to play',640,92,32,'#ffd166','center',800);
+  const lines=[
+    'Click a keeper (or arrows + Enter) to select them.',
+    'Blue tiles: where they can move. Red tiles: strike range.',
+    'Each keeper moves once and acts once per round, in any order.',
+    'Net Fisher roots foes · Tide Caller splashes neighbours ·',
+    'Courier Gull heals allies instead of striking.',
+    'Every 3 rounds the tide turns. At high tide the low sand',
+    'becomes shallows: crossing costs +1 move, and standing',
+    'in them means +1 damage taken. High rock stays dry.',
+    'Defeat all five dark-tide creatures to win.',
+    'E = end turn · Space = wait · M = sound · R = restart',
+  ];
+  lines.forEach((l,i)=>text(l,640,136+i*27,17,'#e8f2f5','center',600));
+  drawButton(540,392,200,44,'Back  (H)',true);
+}
+function drawEnd(){
+  drawBoard();drawHighlights();G.units.filter(u=>u.alive).forEach(drawUnit);
+  ctx.fillStyle='rgba(8,18,30,0.68)';ctx.fillRect(0,0,1280,480);
+  const win=G.over==='win';
+  text(win?'THE SHOALS HOLD':'THE TIDE PREVAILS',640,150,56,win?'#ffd166':'#c77dff','center',800);
+  const alive=G.units.filter(u=>u.alive&&u.side==='player');
+  text(win?'Every lantern still burns over calm water.':'The lanterns gutter out beneath the dark tide.',
+       640,202,20,'#e8f2f5','center',600);
+  text('Finished in round '+G.round+' · keepers standing: '+alive.length+' of 4'+
+       (alive.length?' ('+alive.map(u=>KINDS[u.kind].name).join(', ')+')':''),
+       640,240,17,'#cfe0e8','center',600);
+  drawButton(515,286,250,54,'Play again  (R)',true);
+}
+function draw(){
+  drawBackground();
+  if(screen==='title'){drawTitle();return;}
+  if(screen==='help'){drawHelp();return;}
+  if(screen==='end'){drawEnd();return;}
+  drawBoard();drawHighlights();
+  // cursor
+  if(G.phase==='player'){ctx.strokeStyle='rgba(255,255,255,0.55)';ctx.lineWidth=2;
+    rr(BX+G.cursor.x*TILE+5,BY+G.cursor.y*TILE+5,TILE-10,TILE-10,8);ctx.stroke();}
+  G.units.filter(u=>u.alive).forEach(drawUnit);
+  for(const f of G.floaters)text(f.text,tileCX(f.x),tileCY(f.y)-30-f.t*26,19,f.color,'center',800);
+  drawPanel();
+}
+
+// ---------- staged screenshot scenes ----------
+function stage(shot){
+  G=newGame(SEED);screen='play';
+  if(shot==='start'){screen='title';}
+  else if(shot==='select'){
+    G.units[2].x=3;G.units[2].y=3;G.selected=G.units[2];G.cursor={x:3,y:3}; // Tide Caller mid-board, ranges shown
+    G.units[1].x=2;G.units[1].y=3;G.units[5].x=5;G.units[5].y=3;
+  }else if(shot==='tide'){
+    G.round=5; // high tide
+    const pos=[[3,2],[2,3],[1,4],[2,1],[5,2],[6,3],[5,4],[7,4],[4,1]];
+    G.units.forEach((u,i)=>{u.x=pos[i][0];u.y=pos[i][1];});
+    G.units[0].hp=19;G.units[4].hp=13;G.units[5].hp=9;G.units[2].hp=12;
+    G.selected=G.units[0];G.cursor={x:3,y:2};
+    G.log=['The tide rises — low ground floods!','Net Fisher roots the Gloom Crab!','Round 5 — tide turns in 2.'];
+    G.units[4].rooted=1;
+  }else if(shot==='end'){
+    G.round=8;G.over='win';screen='end';
+    G.units.forEach(u=>{if(u.side==='enemy')u.alive=false;});
+    G.units[1].hp=11;G.units[2].hp=16;G.units[3].alive=false;G.units[0].hp=17;
+    G.log=['Tide Caller splashes the last eel.','The shoals are safe.'];
+  }
+  draw();
+}
+
+// ---------- input ----------
+function tileFromEvent(e){
+  const r=canvas.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*1280/r.width,my=(e.clientY-r.top)*480/r.height;
+  return {mx,my,x:Math.floor((mx-BX)/TILE),y:Math.floor((my-BY)/TILE)};
+}
+function clickTile(x,y){
+  if(screen!=='play'||G.phase!=='player'||G.over||!inBoard(x,y))return;
+  G.cursor={x,y};
+  const occ=unitAt(x,y),sel=G.selected;
+  if(sel&&!sel.acted&&occ&&occ.side==='enemy'&&manhattan(sel,occ)<=KINDS[sel.kind].range){
+    damage(sel,occ);sel.acted=true;beep(180,0.18,'square');
+    if(sel.moved)G.selected=null;draw();return;
+  }
+  if(sel&&!sel.acted&&occ&&occ.side==='player'&&KINDS[sel.kind].heal&&occ.hp<occ.maxHp&&manhattan(sel,occ)<=KINDS[sel.kind].range){
+    healUnit(sel,occ);sel.acted=true;beep(660,0.2,'sine');
+    if(sel.moved)G.selected=null;draw();return;
+  }
+  if(sel&&!sel.moved&&moveRange(sel).has(key(x,y))){
+    sel.x=x;sel.y=y;sel.moved=true;beep(440,0.1,'sine');
+    if(sel.acted)G.selected=null;draw();return;
+  }
+  if(occ&&occ.side==='player'){G.selected=occ;beep(520,0.08,'sine');}
+  else G.selected=null;
+  draw();
+}
+if(canvas.addEventListener)canvas.addEventListener('click',e=>{
+  const{mx,my,x,y}=tileFromEvent(e);
+  if(screen==='title'){if(mx>515&&mx<765&&my>300&&my<354){screen='play';beep(523,0.15);}draw();return;}
+  if(screen==='help'){screen='play';draw();return;}
+  if(screen==='end'){if(mx>515&&mx<765&&my>286&&my<340){G=newGame();screen='play';}draw();return;}
+  // panel buttons
+  if(mx>610&&mx<800&&my>404&&my<448){endPlayerPhase();draw();return;}
+  if(mx>816&&mx<966&&my>404&&my<448){soundOn=!soundOn;draw();return;}
+  if(mx>982&&mx<1132&&my>404&&my<448){screen='help';draw();return;}
+  if(mx>1148&&mx<1222&&my>404&&my<448){G=newGame();screen='play';draw();return;}
+  clickTile(x,y);
+});
+if(canvas.addEventListener)canvas.addEventListener('mousemove',e=>{
+  const{x,y}=tileFromEvent(e);
+  G.hover=inBoard(x,y)?{x,y}:null;
+  if(screen==='play')draw();
+});
+if(document.addEventListener)document.addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(k==='m'){soundOn=!soundOn;draw();return;}
+  if(k==='h'){screen=screen==='help'?'play':'help';draw();return;}
+  if(k==='r'){G=newGame();screen='play';draw();return;}
+  if(screen==='title'&&(k==='enter'||k===' ')){screen='play';draw();return;}
+  if(screen!=='play')return;
+  if(k==='arrowleft'||k==='a')G.cursor.x=Math.max(0,G.cursor.x-1);
+  else if(k==='arrowright'||k==='d')G.cursor.x=Math.min(COLS-1,G.cursor.x+1);
+  else if(k==='arrowup'||k==='w')G.cursor.y=Math.max(0,G.cursor.y-1);
+  else if(k==='arrowdown'||k==='s')G.cursor.y=Math.min(ROWS-1,G.cursor.y+1);
+  else if(k==='enter')clickTile(G.cursor.x,G.cursor.y);
+  else if(k==='e')endPlayerPhase();
+  else if(k===' '&&G.selected){G.selected.moved=G.selected.acted=true;G.selected=null;}
+  else if(k==='escape')G.selected=null;
+  else return;
+  e.preventDefault();draw();
+});
+
+// animation: floaters + flash decay (skipped for staged shots)
+function tick(){
+  let dirty=false;
+  for(const f of G.floaters){f.t+=0.03;dirty=true;}
+  G.floaters=G.floaters.filter(f=>f.t<1.4);
+  for(const u of G.units)if(u.flash>0){u.flash=Math.max(0,u.flash-0.06);dirty=true;}
+  if(dirty&&screen==='play')draw();
+  requestAnimationFrame(tick);
+}
+if(SHOT)stage(SHOT);else{draw();requestAnimationFrame(tick);}
+globalThis.Tidebound={newGame,autoBattle,moveRange,attackTiles,tideHigh,isShallow,KINDS,
+  get state(){return G;},set state(v){G=v;}};
+</script>
+</body>
+</html>
